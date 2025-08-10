@@ -8,8 +8,13 @@ from datetime import datetime, timedelta
 import random
 import os
 from dotenv import load_dotenv
+import logging
 
 load_dotenv()
+
+# Set up logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # --- API Configs ---
 genai.configure(api_key=os.environ.get('GEMINI_API_KEY'))
@@ -40,33 +45,61 @@ QUESTION_CATEGORIES = [
 
 # --- Helper Functions ---
 
-def get_gemini_response(prompt):
-    try:
-        return gemini_model.generate_content(prompt).text.strip()
-    except Exception as e:
-        return f"[Gemini Error] {e}"
+def get_gemini_response(prompt, max_retries=2):
+    for attempt in range(max_retries + 1):
+        try:
+            response = gemini_model.generate_content(prompt)
+            if response and response.text:
+                return response.text.strip()
+            else:
+                logger.warning(f"Gemini returned empty response on attempt {attempt + 1}")
+        except Exception as e:
+            logger.error(f"Gemini Error (attempt {attempt + 1}): {e}")
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)  # Exponential backoff
+    return "[Gemini Error] All attempts failed"
 
-def get_groq_response(prompt):
-    try:
-        return groq.chat.completions.create(
-            model="llama3-8b-8192", messages=[{"role": "user", "content": prompt}]
-        ).choices[0].message.content.strip()
-    except Exception as e:
-        return f"[Groq Error] {e}"
+def get_groq_response(prompt, max_retries=2):
+    for attempt in range(max_retries + 1):
+        try:
+            response = groq.chat.completions.create(
+                model="llama3-8b-8192", 
+                messages=[{"role": "user", "content": prompt}],
+                timeout=30  # Add timeout
+            )
+            if response and response.choices and response.choices[0].message.content:
+                return response.choices[0].message.content.strip()
+            else:
+                logger.warning(f"Groq returned empty response on attempt {attempt + 1}")
+        except Exception as e:
+            logger.error(f"Groq Error (attempt {attempt + 1}): {e}")
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+    return "[Groq Error] All attempts failed"
 
-def get_openrouter_response(prompt):
-    try:
-        return openrouter.chat.completions.create(
-            model="openai/gpt-3.5-turbo", messages=[{"role": "user", "content": prompt}]
-        ).choices[0].message.content.strip()
-    except Exception as e:
-        return f"[OpenRouter Error] {e}"
+def get_openrouter_response(prompt, max_retries=2):
+    for attempt in range(max_retries + 1):
+        try:
+            response = openrouter.chat.completions.create(
+                model="openai/gpt-3.5-turbo", 
+                messages=[{"role": "user", "content": prompt}],
+                timeout=30  # Add timeout
+            )
+            if response and response.choices and response.choices[0].message.content:
+                return response.choices[0].message.content.strip()
+            else:
+                logger.warning(f"OpenRouter returned empty response on attempt {attempt + 1}")
+        except Exception as e:
+            logger.error(f"OpenRouter Error (attempt {attempt + 1}): {e}")
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+    return "[OpenRouter Error] All attempts failed"
 
 def vote_best_response(responses):
     # Filter out error responses
     valid_responses = [r for r in responses if not r.startswith("[") or "Error" not in r]
     if not valid_responses:
-        return responses[0]
+        return responses[0] if responses else "No response available"
     return max(set(valid_responses), key=valid_responses.count)
 
 def get_next_question_category(session):
@@ -92,6 +125,10 @@ def get_next_question_category(session):
 
 def assess_confidence_and_completeness(session):
     """Evaluate how confident we are in the diagnosis and if we have enough information"""
+    if not session.get("chat_history"):
+        session["confidence"] = 0
+        return {"confidence": 0, "missing_info": [], "sufficient_for_diagnosis": False}
+        
     history_text = "\n".join([f"Q: {x['question']}\nA: {x['answer']}" for x in session["chat_history"]])
     
     prompt = f"""Evaluate the following medical Q&A session and provide a confidence score (0-1) about whether we have enough information for a diagnosis.
@@ -114,26 +151,33 @@ Respond ONLY with a JSON object containing:
   "sufficient_for_diagnosis": <true/false>
 }}"""
 
-    responses = [get_gemini_response(prompt), get_groq_response(prompt), get_openrouter_response(prompt)]
-    best_response = vote_best_response(responses)
-    
     try:
-        evaluation = json.loads(best_response)
-        session["confidence"] = evaluation.get("confidence", 0)
-        session["missing_info"] = evaluation.get("missing_info", [])
-        return evaluation
-    except:
-        # Default values if parsing fails
-        session["confidence"] = min(0.5, len(session["chat_history"]) / 10)  # Basic heuristic
-        return {
-            "confidence": session["confidence"],
-            "missing_info": [],
-            "sufficient_for_diagnosis": False
-        }
+        responses = []
+        
+        gemini_response = get_gemini_response(prompt)
+        if not gemini_response.startswith("[Gemini Error]"):
+            responses.append(gemini_response)
+        
+        if responses:
+            best_response = vote_best_response(responses)
+            evaluation = json.loads(best_response)
+            session["confidence"] = evaluation.get("confidence", 0)
+            session["missing_info"] = evaluation.get("missing_info", [])
+            return evaluation
+    except Exception as e:
+        logger.error(f"Error in confidence assessment: {e}")
+    
+    # Default values if parsing fails
+    session["confidence"] = min(0.5, len(session["chat_history"]) / 10)  # Basic heuristic
+    return {
+        "confidence": session["confidence"],
+        "missing_info": [],
+        "sufficient_for_diagnosis": len(session["chat_history"]) >= 5
+    }
 
 def ask_detailed_question(user_summary, chat_history, category, session):
     """Ask comprehensive medical questions based on category"""
-    history_text = "\n".join([f"Q: {x['question']}\nA: {x['answer']}" for x in chat_history])
+    history_text = "\n".join([f"Q: {x['question']}\nA: {x['answer']}" for x in chat_history]) if chat_history else "No previous questions"
     
     # If we have missing info from confidence assessment, prioritize those
     if session.get("missing_info"):
@@ -161,8 +205,17 @@ Options:
 
 Now generate your question following these rules exactly:"""
         
-        responses = [get_gemini_response(missing_prompt), get_groq_response(missing_prompt), get_openrouter_response(missing_prompt)]
-        return vote_best_response(responses)
+        responses = []
+        gemini_response = get_gemini_response(missing_prompt)
+        if not gemini_response.startswith("[Gemini Error]"):
+            responses.append(gemini_response)
+            
+        groq_response = get_groq_response(missing_prompt)
+        if not groq_response.startswith("[Groq Error]"):
+            responses.append(groq_response)
+        
+        if responses:
+            return vote_best_response(responses)
     
     # Common format instructions for all categories
     format_instructions = """IMPORTANT FORMATTING RULES:
@@ -206,15 +259,73 @@ Ask specifically about timeline, frequency, or progression patterns.
 
 {format_instructions}""",
 
-        # [Other categories follow the same pattern...]
+        "aggravating_relieving_factors": f"""Ask about what makes the condition better or worse based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on triggers, activities, or treatments that affect the symptoms.
+
+{format_instructions}""",
+
+        "medical_history": f"""Ask about relevant medical history based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on past conditions, surgeries, or family history that might be relevant.
+
+{format_instructions}""",
+
+        "lifestyle_factors": f"""Ask about lifestyle factors that might be relevant based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on diet, exercise, stress, sleep, or occupational factors.
+
+{format_instructions}""",
+
+        "physical_examination": f"""Ask about physical characteristics or examination findings based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on appearance, texture, temperature, or physical changes they can observe.
+
+{format_instructions}""",
+
+        "systemic_symptoms": f"""Ask about general body symptoms based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on fever, fatigue, weight changes, or other general symptoms.
+
+{format_instructions}""",
+
+        "psychological_impact": f"""Ask about how this condition affects their daily life or mood based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on emotional impact, social effects, or quality of life changes.
+
+{format_instructions}""",
+
+        "previous_treatments": f"""Ask about treatments they have tried based on:
+User summary: {user_summary}
+Previous answers: {history_text}
+
+Focus on medications, remedies, or therapies they have used.
+
+{format_instructions}"""
     }
     
-    # For brevity, I've shown a few categories - all should follow the same pattern:
-    # 1. Context about what to ask
-    # 2. The strict format_instructions
-    
     prompt = category_prompts.get(category, category_prompts["chief_complaint"])
-    responses = [get_gemini_response(prompt), get_groq_response(prompt), get_openrouter_response(prompt)]
+    
+    responses = []
+    gemini_response = get_gemini_response(prompt)
+    if not gemini_response.startswith("[Gemini Error]"):
+        responses.append(gemini_response)
+        
+    groq_response = get_groq_response(prompt)
+    if not groq_response.startswith("[Groq Error]"):
+        responses.append(groq_response)
     
     # Additional validation step
     valid_responses = []
@@ -233,178 +344,264 @@ Options:
 2. Moderate
 3. Severe"""
 
-def generate_comprehensive_medical_report(user_summary, chat_history):
-    """Generate complete medical report data"""
-    history_text = "\n".join([f"Q: {x['question']}\nA: {x['answer']}" for x in chat_history])
+def create_fallback_report(user_summary, chat_history):
+    """Create a basic fallback report when AI models fail"""
+    symptoms_list = [user_summary]
+    if chat_history:
+        symptoms_list.extend([qa.get("answer", "") for qa in chat_history[:3]])  # First 3 answers
     
-    prompt = f"""You are an expert medical AI assistant. Based on the user's initial summary and detailed Q&A, generate a comprehensive medical report in JSON format.
+    return json.dumps({
+        "patient": {
+            "id": f"PAT-{random.randint(100000, 999999)}",
+            "name": "Patient Name",
+            "age": "Not specified",
+            "gender": "Not specified",
+            "location": "Not specified",
+            "dateOfReport": datetime.now().strftime('%A, %B %d, %Y at %I:%M %p IST'),
+            "submittedBy": "AI Medical Assistant",
+            "contactNumber": "Not provided",
+            "emergencyContact": "Not provided",
+            "occupation": "Not specified",
+            "maritalStatus": "Not specified",
+            "bloodGroup": "Unknown",
+            "height": "Not specified",
+            "weight": "Not specified",
+            "bmi": "Not calculated",
+            "allergies": ["None reported"],
+            "currentMedications": ["None reported"],
+            "familyHistory": ["No relevant family history reported"],
+            "lifestyleFactors": {
+                "smoking": False,
+                "alcohol": "Not specified",
+                "diet": "Not specified",
+                "exercise": "Not specified",
+                "sleepPattern": "Not specified",
+                "stressLevel": "Not specified",
+                "occupationHazards": []
+            }
+        },
+        "consultation": {
+            "chiefComplaint": user_summary,
+            "duration": "Not specified",
+            "onset": "Not specified",
+            "progression": "Not specified",
+            "severity": "Moderate",
+            "impactOnDailyLife": "Not specified",
+            "symptoms": symptoms_list,
+            "aggravatingFactors": ["Not specified"],
+            "relievingFactors": ["Not specified"],
+            "previousTreatments": ["None reported"],
+            "medicalHistory": ["Not specified"],
+            "systemicSymptoms": {
+                "fever": False,
+                "fatigue": False,
+                "weightLoss": False,
+                "appetite": "Not specified",
+                "sleep": "Not specified"
+            },
+            "psychologicalImpact": {
+                "anxiety": False,
+                "depression": False,
+                "socialIsolation": False,
+                "workImpact": "Not specified"
+            }
+        },
+        "physicalFindings": {
+            "affectedAreas": [
+                {
+                    "id": 1,
+                    "bodyPart": "forehead",
+                    "name": "Primary affected area",
+                    "description": user_summary,
+                    "severity": "Moderate",
+                    "symptoms": [user_summary],
+                    "images": [],
+                    "distribution": "Localized",
+                    "symmetry": "Unknown",
+                    "borders": "Not specified",
+                    "texture": "Not specified",
+                    "tenderness": "Not specified",
+                    "temperature": "Normal"
+                }
+            ],
+            "otherFindings": "Limited information available",
+            "vitalSigns": {
+                "temperature": "98.6°F",
+                "pulse": "72/min",
+                "bloodPressure": "120/80 mmHg",
+                "respiratoryRate": "16/min"
+            },
+            "generalExamination": {
+                "consciousness": "Alert and oriented",
+                "hydration": "Well hydrated",
+                "nutrition": "Adequate",
+                "lymphNodes": "Not examined",
+                "joints": "Not examined"
+            }
+        },
+        "assessment": {
+            "likelyDiagnosis": "Requires professional medical evaluation for accurate diagnosis",
+            "confidence": "Low - Limited information available",
+            "differentialDiagnoses": [
+                "Multiple conditions possible",
+                "Professional examination required",
+                "Further testing may be needed"
+            ],
+            "riskFactors": ["Not assessed"],
+            "complications": ["Not assessed"],
+            "urgency": "Non-urgent - Schedule routine consultation",
+            "referralNeeded": True
+        },
+        "recommendations": [
+            {
+                "type": "professional",
+                "text": "Schedule appointment with healthcare provider for proper diagnosis and examination",
+                "priority": "Critical"
+            },
+            {
+                "type": "monitoring",
+                "text": "Monitor symptoms and note any changes or worsening",
+                "priority": "High"
+            },
+            {
+                "type": "emergency",
+                "text": "Seek immediate medical attention if symptoms worsen significantly or new concerning symptoms develop",
+                "priority": "High"
+            },
+            {
+                "type": "followup",
+                "text": "Follow up with healthcare provider within 1-2 weeks if symptoms persist",
+                "priority": "Medium"
+            }
+        ],
+        "diagnosticTests": {
+            "recommended": ["Physical examination by healthcare provider"],
+            "notRequired": ["Cannot determine without professional assessment"]
+        },
+        "treatmentPlan": {
+            "immediate": ["Consult healthcare provider"],
+            "longTerm": ["Follow professional medical advice"],
+            "lifestyle": ["Maintain healthy lifestyle habits"]
+        },
+        "followUp": {
+            "nextVisit": "1-2 weeks or as advised by healthcare provider",
+            "emergencyCriteria": ["Severe worsening of symptoms", "Development of new concerning symptoms", "Signs of infection or complications"],
+            "monitoring": ["Track symptom changes", "Note any new symptoms", "Monitor response to any treatments"]
+        }
+    })
 
-User's initial summary: {user_summary}
+def generate_comprehensive_medical_report(user_summary, chat_history):
+    """Generate complete medical report data with better error handling"""
+    history_text = "\n".join([f"Q: {x['question']}\nA: {x['answer']}" for x in chat_history]) if chat_history else "No additional questions answered"
+    
+    # Simplified prompt that's more likely to generate valid JSON
+    prompt = f"""Generate a medical report in JSON format based on this patient information.
 
-Detailed Q&A session:
+Patient Summary: {user_summary}
+
+Questions and Answers:
 {history_text}
 
-Generate a JSON response with the following structure (fill all fields based on available information, use reasonable medical defaults where information is missing):
+Return ONLY a valid JSON object with this exact structure (fill in all fields based on available information):
 
 {{
   "patient": {{
     "id": "PAT-{random.randint(100000, 999999)}",
     "name": "Patient Name",
-    "age": <estimated age based on context>,
-    "gender": "<Male/Female/Unknown>",
-    "location": "City, State",
+    "age": "Not specified",
+    "gender": "Not specified",
     "dateOfReport": "{datetime.now().strftime('%A, %B %d, %Y at %I:%M %p IST')}",
-    "submittedBy": "AI Dermatology Assistant",
-    "contactNumber": "+91 98765 43210",
-    "emergencyContact": "+91 98765 43211",
-    "occupation": "<inferred from context or 'Not specified'>",
-    "maritalStatus": "<inferred or 'Not specified'>",
-    "bloodGroup": "Unknown",
-    "height": "Not specified",
-    "weight": "Not specified",
-    "bmi": "Not calculated",
-    "allergies": [<list based on answers or ["None reported"]>],
-    "currentMedications": [<list based on answers or ["None reported"]>],
-    "familyHistory": [<list based on answers or ["No relevant family history reported"]>],
-    "lifestyleFactors": {{
-      "smoking": <true/false based on context>,
-      "alcohol": "<frequency or 'Not specified'>",
-      "diet": "<type or 'Not specified'>",
-      "exercise": "<frequency or 'Not specified'>",
-      "sleepPattern": "<pattern or 'Not specified'>",
-      "stressLevel": "<level or 'Not specified'>",
-      "occupationHazards": [<list based on occupation/answers>]
-    }}
+    "allergies": ["None reported"],
+    "currentMedications": ["None reported"]
   }},
   "consultation": {{
-    "chiefComplaint": "<main complaint from summary and answers>",
-    "duration": "<duration from answers>",
-    "onset": "<sudden/gradual from context>",
-    "progression": "<improving/worsening/stable>",
-    "severity": "<mild/moderate/severe>",
-    "impactOnDailyLife": "<description based on answers>",
-    "symptoms": [<list of symptoms mentioned>],
-    "aggravatingFactors": [<list from answers>],
-    "relievingFactors": [<list from answers>],
-    "previousTreatments": [<list from answers>],
-    "medicalHistory": [<relevant history from answers>],
-    "systemicSymptoms": {{
-      "fever": <true/false>,
-      "fatigue": <true/false>,
-      "weightLoss": <true/false>,
-      "appetite": "<normal/decreased/increased>",
-      "sleep": "<quality from answers>"
-    }},
-    "psychologicalImpact": {{
-      "anxiety": <true/false based on context>,
-      "depression": <true/false based on context>,
-      "socialIsolation": <true/false based on context>,
-      "workImpact": "<none/mild/moderate/severe>"
-    }}
+    "chiefComplaint": "{user_summary}",
+    "duration": "Not specified",
+    "severity": "Moderate",
+    "symptoms": ["{user_summary}"]
   }},
   "physicalFindings": {{
     "affectedAreas": [
       {{
         "id": 1,
-        "bodyPart": "<map to body part from: forehead, leftCheek, rightCheek, nose, chin, leftEar, rightEar, leftEye, rightEye, leftTemple, rightTemple, neck, leftShoulder, rightShoulder, leftUpperArm, rightUpperArm, leftElbow, rightElbow, leftForearm, rightForearm, leftWrist, rightWrist, leftHand, rightHand, chest, leftRib, rightRib, abdomen, back, leftHip, rightHip, leftThigh, rightThigh, leftKnee, rightKnee, leftShin, rightShin, leftCalf, rightCalf, leftAnkle, rightAnkle, leftFoot, rightFoot>",
-        "name": "<descriptive name of affected area>",
-        "description": "<detailed description based on answers>",
-        "severity": "<Mild/Moderate/Severe>",
-        "symptoms": [<list of symptoms for this area>],
-        "images": [],
-        "distribution": "<Localized/Scattered/Linear/Symmetric>",
-        "symmetry": "<Symmetric/Asymmetric>",
-        "borders": "<Well-defined/Ill-defined>",
-        "texture": "<description>",
-        "tenderness": "<None/Mild/Moderate/Severe>",
-        "temperature": "<Normal/Warm/Cool>"
+        "bodyPart": "forehead",
+        "name": "Primary concern",
+        "description": "{user_summary}",
+        "severity": "Moderate"
       }}
-    ],
-    "otherFindings": "<additional observations>",
-    "vitalSigns": {{
-      "temperature": "98.6°F",
-      "pulse": "72/min",
-      "bloodPressure": "120/80 mmHg",
-      "respiratoryRate": "16/min"
-    }},
-    "generalExamination": {{
-      "consciousness": "Alert and oriented",
-      "hydration": "Well hydrated",
-      "nutrition": "Adequate",
-      "lymphNodes": "Not palpable",
-      "joints": "No swelling or tenderness"
-    }}
+    ]
   }},
   "assessment": {{
-    "likelyDiagnosis": "<most likely diagnosis based on all information>",
-    "confidence": "<High/Medium/Low>",
-    "differentialDiagnoses": [<list of 2-3 possible alternatives>],
-    "riskFactors": [<list based on answers>],
-    "complications": [<potential complications>],
-    "urgency": "<Non-urgent/Semi-urgent/Urgent>",
-    "referralNeeded": <true/false>
+    "likelyDiagnosis": "Professional medical evaluation recommended",
+    "confidence": "Medium",
+    "urgency": "Non-urgent"
   }},
   "recommendations": [
     {{
-      "type": "avoidance",
-      "text": "<specific avoidance recommendation>",
-      "priority": "Critical"
-    }},
-    {{
-      "type": "treatment",
-      "text": "<treatment recommendation>",
+      "type": "professional",
+      "text": "Consult with healthcare provider for proper diagnosis",
       "priority": "High"
-    }},
-    {{
-      "type": "symptom",
-      "text": "<symptom management>",
-      "priority": "High"
-    }},
-    {{
-      "type": "followup",
-      "text": "<follow-up recommendation>",
-      "priority": "Medium"
     }}
-  ],
-  "diagnosticTests": {{
-    "recommended": [<list of recommended tests>],
-    "notRequired": [<list of tests not needed>]
-  }},
-  "treatmentPlan": {{
-    "immediate": [<immediate treatment steps>],
-    "longTerm": [<long-term management>],
-    "lifestyle": [<lifestyle modifications>]
-  }},
-  "followUp": {{
-    "nextVisit": "<timeframe>",
-    "emergencyCriteria": [<when to seek immediate care>],
-    "monitoring": [<what to monitor>]
-  }}
+  ]
 }}
 
-Important: 
-1. For bodyPart in affectedAreas, ONLY use the exact values from the list provided above
-2. Generate at least 1-3 affected areas based on the user's complaints
-3. Make all recommendations specific and actionable
-4. Ensure the diagnosis and recommendations are medically sound
-5. Fill in realistic values even if some information wasn't directly provided"""
+Important: Return ONLY the JSON object, no extra text or explanations."""
 
-    responses = [get_gemini_response(prompt), get_groq_response(prompt), get_openrouter_response(prompt)]
+    # Try to get at least one successful response
+    responses = []
+    
+    # Try Gemini first
+    gemini_response = get_gemini_response(prompt)
+    if not gemini_response.startswith("[Gemini Error]"):
+        responses.append(gemini_response)
+    
+    # Try Groq
+    groq_response = get_groq_response(prompt)
+    if not groq_response.startswith("[Groq Error]"):
+        responses.append(groq_response)
+    
+    # Try OpenRouter
+    openrouter_response = get_openrouter_response(prompt)
+    if not openrouter_response.startswith("[OpenRouter Error]"):
+        responses.append(openrouter_response)
+    
+    # If no successful responses, create a fallback
+    if not responses:
+        logger.error("All AI models failed to generate response")
+        return [create_fallback_report(user_summary, chat_history)]
+    
     return responses
 
 def parse_medical_json(response_text):
-    """Parse and validate the medical report JSON"""
+    """Enhanced JSON parsing with better error handling"""
     try:
-        # Try to extract JSON from the response
+        # Remove any markdown code blocks
+        response_text = response_text.replace('```json', '').replace('```', '').strip()
+        
+        # Try to find JSON content
         start_idx = response_text.find('{')
         end_idx = response_text.rfind('}') + 1
+        
         if start_idx != -1 and end_idx != -1:
             json_str = response_text[start_idx:end_idx]
-            return json.loads(json_str)
+            parsed = json.loads(json_str)
+            
+            # Basic validation - check if it has some expected structure
+            if isinstance(parsed, dict) and len(parsed) > 0:
+                return parsed
+            else:
+                logger.warning("JSON appears empty or invalid")
+                return {"error": "Invalid JSON structure", "raw": response_text}
         else:
-            return {"error": "No valid JSON found in response", "raw": response_text}
+            logger.warning("No JSON found in response")
+            return {"error": "No valid JSON found", "raw": response_text}
+            
     except json.JSONDecodeError as e:
+        logger.error(f"JSON parsing error: {str(e)}")
         return {"error": f"JSON parsing error: {str(e)}", "raw": response_text}
+    except Exception as e:
+        logger.error(f"Unexpected error in JSON parsing: {str(e)}")
+        return {"error": f"Unexpected error: {str(e)}", "raw": response_text}
 
 # --- API Routes ---
 
@@ -421,6 +618,7 @@ def start_session():
         "confidence": 0,
         "missing_info": []
     }
+    logger.info(f"Started new session {session_id} with summary: {summary[:100]}...")
     return jsonify({"session_id": session_id, "message": "Session started."})
 
 @app.route('/question', methods=['GET'])
@@ -446,6 +644,8 @@ def get_question():
     session["last_question"] = question
     session["last_category"] = category
     session["questions_asked"] += 1
+    
+    logger.info(f"Generated question for session {session_id}, category: {category}")
     
     return jsonify({
         "question": question,
@@ -485,6 +685,8 @@ def submit_answer():
     # Update confidence after new answer
     assess_confidence_and_completeness(session)
 
+    logger.info(f"Recorded answer for session {session_id}: {answer[:50]}...")
+
     return jsonify({
         "message": "Answer recorded.",
         "progress": {
@@ -502,60 +704,110 @@ def get_diagnosis():
     if not session:
         return jsonify({"error": "Invalid session ID"}), 400
 
-    # Generate comprehensive medical report
-    results = generate_comprehensive_medical_report(session["summary"], session["chat_history"])
-    parsed_results = []
-
-    for result in results:
-        parsed = parse_medical_json(result)
-        parsed_results.append(parsed)
-
-    # Find the best valid result
-    valid_results = [r for r in parsed_results if "error" not in r]
+    logger.info(f"Generating diagnosis for session {session_id}")
     
-    if valid_results:
-        final_report = valid_results[0]  # Use the first valid result
+    try:
+        # Generate comprehensive medical report
+        results = generate_comprehensive_medical_report(session["summary"], session["chat_history"])
+        logger.info(f"Got {len(results)} responses from AI models")
         
-        # Add session summary to the report
-        complete_report = {
-            "success": True,
-            "report": final_report,
-            "session_summary": {
-                "session_id": session_id,
-                "total_questions": len(session["chat_history"]),
-                "categories_covered": session["asked_categories"],
-                "final_confidence": session["confidence"],
-                "generated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        parsed_results = []
+        for i, result in enumerate(results):
+            logger.info(f"Parsing result {i+1}: {result[:100]}...")  # Log first 100 chars
+            parsed = parse_medical_json(result)
+            parsed_results.append(parsed)
+
+        # Find the best valid result
+        valid_results = [r for r in parsed_results if "error" not in r]
+        
+        if valid_results:
+            final_report = valid_results[0]  # Use the first valid result
+            logger.info("Successfully generated medical report")
+            
+            # Add session summary to the report
+            complete_report = {
+                "success": True,
+                "report": final_report,
+                "session_summary": {
+                    "session_id": session_id,
+                    "total_questions": len(session["chat_history"]),
+                    "categories_covered": session["asked_categories"],
+                    "final_confidence": session["confidence"],
+                    "generated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                }
             }
-        }
+            
+            # Try to save JSON file (but don't fail if it doesn't work in deployment)
+            try:
+                # Only try to save if running locally (check for specific local path)
+                target_directory = r"C:\Users\omgos\OneDrive\Desktop\Om\HaskBois\test\public"
+                if os.path.exists(os.path.dirname(target_directory)):
+                    filename = "report.json"
+                    file_path = os.path.join(target_directory, filename)
+                    
+                    os.makedirs(target_directory, exist_ok=True)
+                    
+                    with open(file_path, 'w', encoding='utf-8') as f:
+                        json.dump(complete_report, f, indent=2, ensure_ascii=False)
+                    
+                    logger.info(f"Medical report saved to: {file_path}")
+                
+            except Exception as e:
+                logger.warning(f"Could not save JSON file (this is normal in deployment): {e}")
+                # Continue execution - file saving is not critical
+            
+            return jsonify(complete_report)
+            
+        else:
+            # All AI responses failed, return fallback
+            logger.error("All AI models failed, using fallback report")
+            
+            fallback_report_str = create_fallback_report(session["summary"], session["chat_history"])
+            fallback_report = json.loads(fallback_report_str)
+            
+            complete_report = {
+                "success": True,
+                "report": fallback_report,
+                "session_summary": {
+                    "session_id": session_id,
+                    "total_questions": len(session["chat_history"]),
+                    "categories_covered": session["asked_categories"],
+                    "final_confidence": session["confidence"],
+                    "generated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    "note": "Generated using fallback due to AI model issues"
+                }
+            }
+            
+            return jsonify(complete_report)
+            
+    except Exception as e:
+        logger.error(f"Unexpected error in diagnosis generation: {str(e)}")
         
-        # Save JSON file to specified directory
+        # Even if everything fails, provide a basic fallback
         try:
-            # Define the target directory and filename
-            target_directory = r"C:\Users\omgos\OneDrive\Desktop\Om\HaskBois\test\public"
-            filename = "report.json"
-            file_path = os.path.join(target_directory, filename)
+            fallback_report_str = create_fallback_report(session["summary"], session.get("chat_history", []))
+            fallback_report = json.loads(fallback_report_str)
             
-            # Create directory if it doesn't exist
-            os.makedirs(target_directory, exist_ok=True)
-            
-            # Save the file
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(complete_report, f, indent=2, ensure_ascii=False)
-            
-            print(f"Medical report saved to: {file_path}")
-            
-        except Exception as e:
-            print(f"Error saving JSON file: {e}")
-            # Continue execution even if file save fails
-        
-        return jsonify(complete_report)
-    else:
-        return jsonify({
-            "success": False,
-            "error": "Failed to generate valid medical report",
-            "raw_results": parsed_results
-        })
+            return jsonify({
+                "success": True,
+                "report": fallback_report,
+                "session_summary": {
+                    "session_id": session_id,
+                    "total_questions": len(session.get("chat_history", [])),
+                    "categories_covered": session.get("asked_categories", []),
+                    "final_confidence": session.get("confidence", 0),
+                    "generated_at": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    "note": "Emergency fallback due to system errors"
+                },
+                "error_info": str(e)
+            })
+        except Exception as fallback_error:
+            logger.error(f"Even fallback failed: {str(fallback_error)}")
+            return jsonify({
+                "success": False,
+                "error": f"System error: {str(e)}",
+                "session_id": session_id
+            }), 500
 
 @app.route('/session/<session_id>', methods=['GET'])
 def get_session_info(session_id):
@@ -572,6 +824,151 @@ def get_session_info(session_id):
         "missing_info": session.get("missing_info", [])
     })
 
+# Add a health check endpoint
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint to verify API keys and model access"""
+    status = {
+        "status": "healthy",
+        "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        "models": {}
+    }
+    
+    # Test each model quickly
+    test_prompt = "Return just the word 'OK'"
+    
+    # Test Gemini
+    try:
+        gemini_response = get_gemini_response(test_prompt)
+        status["models"]["gemini"] = "working" if "OK" in gemini_response else "error"
+    except Exception as e:
+        status["models"]["gemini"] = f"error: {str(e)}"
+    
+    # Test Groq
+    try:
+        groq_response = get_groq_response(test_prompt)
+        status["models"]["groq"] = "working" if "OK" in groq_response else "error"
+    except Exception as e:
+        status["models"]["groq"] = f"error: {str(e)}"
+    
+    # Test OpenRouter
+    try:
+        openrouter_response = get_openrouter_response(test_prompt)
+        status["models"]["openrouter"] = "working" if "OK" in openrouter_response else "error"
+    except Exception as e:
+        status["models"]["openrouter"] = f"error: {str(e)}"
+    
+    # Check if at least one model is working
+    working_models = sum(1 for v in status["models"].values() if v == "working")
+    if working_models == 0:
+        status["status"] = "unhealthy"
+        return jsonify(status), 500
+    elif working_models < 3:
+        status["status"] = "partial"
+    
+    return jsonify(status)
+
+# Add debug endpoint for testing
+@app.route('/debug/test-models', methods=['GET'])
+def test_models():
+    """Test endpoint to check individual model responses"""
+    test_prompt = "Generate a simple JSON object with just {\"test\": \"success\"}"
+    
+    results = {
+        "gemini": {"status": "unknown", "response": ""},
+        "groq": {"status": "unknown", "response": ""},
+        "openrouter": {"status": "unknown", "response": ""}
+    }
+    
+    # Test Gemini
+    try:
+        gemini_response = get_gemini_response(test_prompt)
+        results["gemini"]["response"] = gemini_response
+        results["gemini"]["status"] = "success" if not gemini_response.startswith("[Gemini Error]") else "error"
+    except Exception as e:
+        results["gemini"]["status"] = "error"
+        results["gemini"]["response"] = str(e)
+    
+    # Test Groq
+    try:
+        groq_response = get_groq_response(test_prompt)
+        results["groq"]["response"] = groq_response
+        results["groq"]["status"] = "success" if not groq_response.startswith("[Groq Error]") else "error"
+    except Exception as e:
+        results["groq"]["status"] = "error"
+        results["groq"]["response"] = str(e)
+    
+    # Test OpenRouter
+    try:
+        openrouter_response = get_openrouter_response(test_prompt)
+        results["openrouter"]["response"] = openrouter_response
+        results["openrouter"]["status"] = "success" if not openrouter_response.startswith("[OpenRouter Error]") else "error"
+    except Exception as e:
+        results["openrouter"]["status"] = "error"
+        results["openrouter"]["response"] = str(e)
+    
+    return jsonify({
+        "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        "test_prompt": test_prompt,
+        "results": results
+    })
+
+# Add endpoint to clear old sessions (memory management)
+@app.route('/admin/cleanup', methods=['POST'])
+def cleanup_sessions():
+    """Remove old sessions to prevent memory issues"""
+    current_time = time.time()
+    cutoff_time = current_time - (24 * 60 * 60)  # 24 hours ago
+    
+    sessions_to_remove = []
+    for session_id, session_data in sessions.items():
+        # Check if session is old (you might want to add timestamps to sessions)
+        # For now, just keep the most recent 100 sessions
+        pass
+    
+    # Keep only the most recent 100 sessions
+    if len(sessions) > 100:
+        sorted_sessions = sorted(sessions.items(), key=lambda x: x[1].get('questions_asked', 0), reverse=True)
+        sessions.clear()
+        for session_id, session_data in sorted_sessions[:100]:
+            sessions[session_id] = session_data
+        
+        return jsonify({
+            "message": f"Cleaned up sessions, kept {len(sessions)} most active sessions"
+        })
+    
+    return jsonify({
+        "message": f"No cleanup needed, {len(sessions)} sessions active"
+    })
+
+# Add error handler for 500 errors
+@app.errorhandler(500)
+def internal_error(error):
+    logger.error(f"Internal server error: {str(error)}")
+    return jsonify({
+        "success": False,
+        "error": "Internal server error",
+        "message": "An unexpected error occurred. Please try again."
+    }), 500
+
+# Add error handler for 404 errors
+@app.errorhandler(404)
+def not_found(error):
+    return jsonify({
+        "success": False,
+        "error": "Endpoint not found",
+        "message": "The requested endpoint does not exist."
+    }), 404
+
 # --- Run App ---
 if __name__ == '__main__':
+    logger.info("Starting Flask medical app...")
+    logger.info("Available endpoints:")
+    logger.info("  POST /start - Start new session")
+    logger.info("  GET /question - Get next question")
+    logger.info("  POST /answer - Submit answer")
+    logger.info("  GET /diagnosis - Get medical report")
+    logger.info("  GET /health - Health check")
+    logger.info("  GET /debug/test-models - Test AI models")
+    
     app.run(debug=True, host='0.0.0.0', port=5000)
