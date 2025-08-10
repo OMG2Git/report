@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: your-flask-app-name
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        fromGroup: your-env-group-name  # (Optional) Store secrets in Render Dashboard
+      - key: GROQ_API_KEY
+        fromGroup: your-env-group-name
+      - key: OPENROUTER_API_KEY
+        fromGroup: your-env-group-name
